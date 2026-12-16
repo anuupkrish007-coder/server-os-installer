@@ -2,20 +2,31 @@
 set -eo pipefail
 
 echo "===================================================="
-echo "  Universal AlmaLinux 8 Installer (Rescue Mode)"
+echo "  Universal AlmaLinux 8 Installer (Rocky Rescue)"
 echo "===================================================="
 
-# 1. Install prerequisites on host
+# 0. Guard: require RPM-based rescue host before touching disks
 if command -v dnf >/dev/null 2>&1; then
-    dnf install -y parted e2fsprogs iproute curl
+    PKG_MGR="dnf"
 elif command -v yum >/dev/null 2>&1; then
-    yum install -y parted e2fsprogs iproute curl
+    PKG_MGR="yum"
+else
+    echo "ERROR: dnf/yum not found. Reboot into Rocky Linux rescue mode first."
+    exit 1
 fi
 
-ACTIVE_IFACE=$(ip route get 1.1.1.1 2>/dev/null | grep -oP 'dev \K\S+' || ip route | grep default | grep -oP 'dev \K\S+' | head -n1)
-MAC_ADDR=$(cat /sys/class/net/${ACTIVE_IFACE}/address 2>/dev/null || true)
+$PKG_MGR install -y parted e2fsprogs iproute curl
 
-echo "--> Detected Network Interface: $ACTIVE_IFACE ($MAC_ADDR)"
+# 1. Auto-detect active NIC, MAC, IP, CIDR, and Gateway
+ACTIVE_IFACE=$(ip route get 1.1.1.1 2>/dev/null | grep -oP 'dev \K\S+' || ip route | awk '/default/ {print $5; exit}')
+MAC_ADDR=$(cat "/sys/class/net/${ACTIVE_IFACE}/address" 2>/dev/null || true)
+DETECTED_CIDR=$(ip -4 -o addr show dev "$ACTIVE_IFACE" 2>/dev/null | awk '{print $4; exit}')
+DETECTED_IP=${DETECTED_CIDR%/*}
+DETECTED_PREFIX=${DETECTED_CIDR#*/}
+DETECTED_GW=$(ip route | awk '/default/ {print $3; exit}')
+
+echo "--> Detected Interface : $ACTIVE_IFACE ($MAC_ADDR)"
+echo "--> Detected Network   : ${DETECTED_IP}/${DETECTED_PREFIX} via ${DETECTED_GW}"
 lsblk -d -o NAME,SIZE,TYPE,MODEL,SERIAL
 
 read -rp "Enter target disk name [default: sda]: " OS_INPUT
@@ -26,14 +37,14 @@ OS_DISK="/dev/${OS_INPUT}"
 read -rp "Enter Hostname [server.localdomain]: " HOSTNAME
 HOSTNAME=${HOSTNAME:-server.localdomain}
 
-read -rp "Enter Server Public IP [83.149.120.156]: " IP_ADDR
-IP_ADDR=${IP_ADDR:-83.149.120.156}
+read -rp "Enter Server Public IP [${DETECTED_IP}]: " IP_ADDR
+IP_ADDR=${IP_ADDR:-$DETECTED_IP}
 
-read -rp "Enter Subnet Netmask [255.255.255.192]: " NETMASK
-NETMASK=${NETMASK:-255.255.255.192}
+read -rp "Enter Subnet Netmask or CIDR [${DETECTED_PREFIX}]: " NETMASK_INPUT
+NETMASK_INPUT=${NETMASK_INPUT:-$DETECTED_PREFIX}
 
-read -rp "Enter Default Gateway IP [83.149.120.190]: " GATEWAY
-GATEWAY=${GATEWAY:-83.149.120.190}
+read -rp "Enter Default Gateway IP [${DETECTED_GW}]: " GATEWAY
+GATEWAY=${GATEWAY:-$DETECTED_GW}
 
 read -rsp "Enter Root Password for New OS: " ROOT_PASS
 echo ""
@@ -44,7 +55,12 @@ cdr() {
     x=${1%%$3*}
     echo $(( $2 + (${#x}/4) ))
 }
-CIDR_PREFIX=$(cdr "$NETMASK")
+
+if [[ "$NETMASK_INPUT" == *.* ]]; then
+    CIDR_PREFIX=$(cdr "$NETMASK_INPUT")
+else
+    CIDR_PREFIX="$NETMASK_INPUT"
+fi
 
 read -rp "WARNING: ALL DATA ON $OS_DISK WILL BE ERASED! Proceed? (type YES): " CONFIRM
 if [[ "$CONFIRM" != "YES" ]]; then
@@ -91,20 +107,17 @@ enabled=1
 gpgcheck=0
 REPO_EOF
 
-echo "--> Bootstrapping base packages..."
+echo "--> Bootstrapping AlmaLinux 8 packages (including linux-firmware)..."
 dnf -y --config=/tmp/almalinux8-bootstrap.repo \
        --installroot=/mnt/target \
        --releasever=8 \
        --setopt=install_weak_deps=False \
        install almalinux-release basesystem bash coreutils dnf \
-               kernel grub2-pc grub2-tools openssh-server NetworkManager iproute \
-               passwd hostname
+               kernel linux-firmware grub2-pc grub2-tools \
+               openssh-server NetworkManager iproute passwd hostname
 
-# Pin releasever inside the installation to avoid future mirror issues
 mkdir -p /mnt/target/etc/dnf/vars
 echo "8" > /mnt/target/etc/dnf/vars/releasever
-
-# Copy default profile files so bash-4.4# prompt doesn't occur
 cp /mnt/target/etc/skel/.bash* /mnt/target/root/ 2>/dev/null || true
 
 echo "--> Binding virtual filesystems..."
@@ -114,19 +127,28 @@ done
 
 # DNS & Hostname
 rm -f /mnt/target/etc/resolv.conf
-cat <<RESOLV > /mnt/target/etc/resolv.conf
+cat << 'RESOLV' > /mnt/target/etc/resolv.conf
 nameserver 1.1.1.1
 nameserver 8.8.8.8
 RESOLV
 
 echo "$HOSTNAME" > /mnt/target/etc/hostname
 
-# Static Network Config
+# Static Network Config bound by MAC address (immune to NIC renames across kernels)
 mkdir -p /mnt/target/etc/sysconfig/network-scripts
-cat <<NETCFG > /mnt/target/etc/sysconfig/network-scripts/ifcfg-${ACTIVE_IFACE}
-DEVICE=${ACTIVE_IFACE}
+if [[ -n "$MAC_ADDR" ]]; then
+    NIC_MATCH_LINE="HWADDR=${MAC_ADDR}"
+else
+    NIC_MATCH_LINE="DEVICE=${ACTIVE_IFACE}"
+fi
+
+cat << NETCFG > /mnt/target/etc/sysconfig/network-scripts/ifcfg-primary
+TYPE=Ethernet
+NAME=primary
+${NIC_MATCH_LINE}
 BOOTPROTO=none
 ONBOOT=yes
+DEFROUTE=yes
 IPADDR=${IP_ADDR}
 PREFIX=${CIDR_PREFIX}
 GATEWAY=${GATEWAY}
@@ -134,30 +156,55 @@ DNS1=1.1.1.1
 DNS2=8.8.8.8
 NETCFG
 
-# Hosts entry
-cat <<HOSTS > /mnt/target/etc/hosts
+cat << HOSTS > /mnt/target/etc/hosts
 127.0.0.1   localhost localhost.localdomain
 ::1         localhost localhost.localdomain
 ${IP_ADDR}  ${HOSTNAME} ${HOSTNAME%%.*}
 HOSTS
 
-# Persistent Fstab
 ROOT_UUID=$(blkid -s UUID -o value "$ROOT_PART")
-cat <<FSTAB > /mnt/target/etc/fstab
+cat << FSTAB > /mnt/target/etc/fstab
 UUID=${ROOT_UUID}  /  ext4  defaults,noatime  0 1
 FSTAB
 
-echo "--> Finalizing bootloader and credentials in chroot..."
-chroot /mnt/target /bin/bash -s <<CHROOT_EOF
+# GRUB defaults (auto-apply intremap=off on HP/HPE hardware)
+SYS_VENDOR=$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || true)
+EXTRA_KARGS=""
+if [[ "$SYS_VENDOR" =~ (HP|Hewlett|HPE) ]]; then
+    EXTRA_KARGS="intremap=off"
+    echo "--> HP/HPE hardware detected ($SYS_VENDOR): adding intremap=off to GRUB."
+fi
+
+mkdir -p /mnt/target/etc/default
+cat << GRUBDEF > /mnt/target/etc/default/grub
+GRUB_TIMEOUT=5
+GRUB_DEFAULT=saved
+GRUB_DISABLE_SUBMENU=true
+GRUB_TERMINAL_OUTPUT="console"
+GRUB_CMDLINE_LINUX="crashkernel=auto ${EXTRA_KARGS}"
+GRUB_DISABLE_RECOVERY="true"
+GRUB_ENABLE_BLSCFG=false
+GRUBDEF
+
+echo "--> Finalizing RPM DB, GRUB, SSH, and services in chroot..."
+chroot /mnt/target /bin/bash -s << CHROOT_EOF
 set -e
 
+# Convert EL9 SQLite RPM DB to native EL8 BDB cleanly
+rm -f /var/lib/rpm/__db.*
+rpm --rebuilddb || true
+if [[ -s /var/lib/rpm/Packages ]]; then
+    rm -f /var/lib/rpm/rpmdb.sqlite*
+fi
+rpm --import /etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux || true
+
 mkdir -p /boot/grub2
-echo "(hd0) $OS_DISK" > /boot/grub2/device.map
-grub2-install --target=i386-pc --recheck "$OS_DISK"
+echo "(hd0) ${OS_DISK}" > /boot/grub2/device.map
+grub2-install --target=i386-pc --recheck "${OS_DISK}"
 grub2-mkconfig -o /boot/grub2/grub.cfg
 
-sed -i 's/#PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config
-sed -i 's/PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config
+sed -i 's/^#*PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config
+grep -q '^PermitRootLogin yes' /etc/ssh/sshd_config || echo 'PermitRootLogin yes' >> /etc/ssh/sshd_config
 echo "root:${ROOT_PASS}" | chpasswd
 
 systemctl enable NetworkManager
